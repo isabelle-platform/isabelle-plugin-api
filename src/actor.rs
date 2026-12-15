@@ -431,6 +431,101 @@ pub const MAINTENANCE_REFUSED: &str =
 // plugin -> core messages
 // ---------------------------------------------------------------------------
 
+/// One audit event a plugin records. Who, what, on which record, in which
+/// project, and whether it worked; `detail` is a JSON object of anything else
+/// worth keeping — never a secret value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AuditEvent {
+    /// Dotted, e.g. `vuln.triage`, `sbom.export`.
+    pub action: String,
+    pub actor_id: u64,
+    pub actor_login: String,
+    pub actor_name: String,
+    /// `user`, `token`, `system` or `anonymous`.
+    pub actor_kind: String,
+    pub ip: String,
+    pub target_collection: String,
+    pub target_id: u64,
+    pub target_label: String,
+    pub workspace: u64,
+    /// `ok`, `denied` or `failed`.
+    pub outcome: String,
+    pub detail: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AuditEvent {
+    /// An event by the user record `user` (or the server, without one).
+    pub fn new(action: &str, user: Option<&Item>) -> Self {
+        let mut ev = AuditEvent {
+            action: action.to_string(),
+            outcome: "ok".to_string(),
+            ..Default::default()
+        };
+        match user {
+            Some(u) => {
+                ev.actor_id = u.id;
+                let login = u.safe_str("login", "");
+                ev.actor_login = if login.is_empty() {
+                    u.safe_str("email", "")
+                } else {
+                    login
+                };
+                ev.actor_name = u.safe_str("name", "");
+                ev.actor_kind = "user".to_string();
+            }
+            None => {
+                ev.actor_name = "System".to_string();
+                ev.actor_kind = "system".to_string();
+            }
+        }
+        ev
+    }
+
+    pub fn target(mut self, collection: &str, id: u64, label: &str) -> Self {
+        self.target_collection = collection.to_string();
+        self.target_id = id;
+        self.target_label = label.to_string();
+        self
+    }
+
+    pub fn workspace(mut self, id: u64) -> Self {
+        self.workspace = id;
+        self
+    }
+
+    pub fn outcome(mut self, outcome: &str) -> Self {
+        self.outcome = outcome.to_string();
+        self
+    }
+
+    pub fn detail(mut self, key: &str, value: serde_json::Value) -> Self {
+        self.detail.insert(key.to_string(), value);
+        self
+    }
+
+    /// The layout the core stores.
+    pub fn to_item(&self) -> Item {
+        let mut itm = Item::new();
+        itm.id = u64::MAX;
+        itm.set_str("action", &self.action);
+        itm.set_u64("actor_id", self.actor_id);
+        itm.set_str("actor_login", &self.actor_login);
+        itm.set_str("actor_name", &self.actor_name);
+        itm.set_str("actor_kind", &self.actor_kind);
+        itm.set_str("ip", &self.ip);
+        itm.set_str("target_collection", &self.target_collection);
+        itm.set_u64("target_id", self.target_id);
+        itm.set_str("target_label", &self.target_label);
+        itm.set_u64("workspace", self.workspace);
+        itm.set_str("outcome", &self.outcome);
+        itm.set_str(
+            "detail",
+            &serde_json::Value::Object(self.detail.clone()).to_string(),
+        );
+        itm
+    }
+}
+
 /// Requests sent from a plugin back into core. Core's main processing task
 /// owns the database/auth/secrets state and answers via oneshot replies.
 #[non_exhaustive]
@@ -597,6 +692,21 @@ pub enum CoreMessage {
     SystemSecretDel {
         name: String,
         reply: oneshot::Sender<Result<bool, String>>,
+    },
+
+    // --- Audit log ---
+    /// Record one event in the server's audit log. The item is an
+    /// [`AuditEvent`] as [`AuditEvent::to_item`] lays it out; the core adds
+    /// the time and the hash chain. Fire-and-forget: an audit log that cannot
+    /// be written is reported in the server log, never to the caller.
+    AuditRecord {
+        event: Item,
+    },
+    /// Read the audit log: `query` is the query string `/audit/list` takes;
+    /// the answer is the JSON that route answers.
+    AuditList {
+        query: String,
+        reply: oneshot::Sender<serde_json::Value>,
     },
 
     // --- Features ---
@@ -995,6 +1105,25 @@ impl CoreHandle {
         self.request(|reply| CoreMessage::SystemSecretDel { name, reply })
             .await
             .unwrap_or_else(|| Err("this core cannot remove system secrets".to_string()))
+    }
+
+    /// Record an event in the audit log. A core without one ignores it.
+    pub async fn audit_record(&self, event: AuditEvent) {
+        let _ = self
+            .tx
+            .send(CoreMessage::AuditRecord {
+                event: event.to_item(),
+            })
+            .await;
+    }
+
+    /// Read the audit log with the query string `/audit/list` takes. A core
+    /// without one answers `{"declared": false, "total": 0, "events": []}`.
+    pub async fn audit_list(&self, query: &str) -> serde_json::Value {
+        let query = query.to_string();
+        self.request(|reply| CoreMessage::AuditList { query, reply })
+            .await
+            .unwrap_or_else(|| serde_json::json!({"declared": false, "total": 0, "events": []}))
     }
 
     // --- Features ---
